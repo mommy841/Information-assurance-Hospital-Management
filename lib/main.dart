@@ -4,6 +4,7 @@ import 'dart:math';
 
 import 'package:flutter/material.dart';
 import 'package:my_first_app/security_lab.dart';
+import 'package:my_first_app/local_data_protection.dart';
 
 void main() => runApp(const HospitalApp());
 
@@ -46,6 +47,16 @@ class HospitalStore extends ChangeNotifier {
   List<Map<String, dynamic>> patients = [];
   List<Map<String, dynamic>> rooms = [];
   List<Map<String, dynamic>> diagnostics = [];
+  List<Map<String, dynamic>> billing = [];
+  Map<String, int> roomDailyRates = {
+    'Patient Room': 250000,
+    'Emergency Room': 400000,
+  };
+  List<Map<String, dynamic>> changeHistory = [];
+  int _nextPatientNumber = 1001;
+  Map<String, Map<String, Map<String, dynamic>>> _lastSavedRecords = {};
+  Future<void> _dataWriteQueue = Future<void>.value();
+  String? storageError;
   int page = 0;
   void selectPage(int next, String label) {
     final permission = switch (label) {
@@ -55,6 +66,8 @@ class HospitalStore extends ChangeNotifier {
       'Diagnostics' => 'diagnostics.view',
       'Staff' => 'staff.manage',
       'Security Lab' => 'security.access',
+      'Backups & history' => 'data.backup.manage',
+      'Billing' => 'billing.manage',
       _ => null,
     };
     if (permission != null && !authorize(permission, 'Open $label page'))
@@ -105,8 +118,12 @@ class HospitalStore extends ChangeNotifier {
                   : 'G'}-${(n + 1).toString().padLeft(2, '0')}',
           'type': type,
           'occupied': false,
+          'occupantType': 'patient',
           'patient': '',
           'patientId': '',
+          'workerName': '',
+          'workerId': '',
+          'workerRole': '',
           'staff': '',
           'reason': '',
         });
@@ -116,7 +133,13 @@ class HospitalStore extends ChangeNotifier {
   File get _file => File(
     '${Directory.current.path}${Platform.pathSeparator}hospital_data.json',
   );
-  Future<void> _load() async {
+  File get dataFile => _file;
+
+  Future<void> _load({bool recoveredFromBackup = false}) async {
+    var restoredDuringLoad = recoveredFromBackup;
+    if (!await _file.exists()) {
+      restoredDuringLoad = await LocalDataProtection.restoreNewestValid(_file);
+    }
     try {
       if (await _file.exists()) {
         final d =
@@ -129,7 +152,38 @@ class HospitalStore extends ChangeNotifier {
         patients = (d['patients'] as List? ?? [])
             .map((x) => Map<String, dynamic>.from(x))
             .toList();
+        var highestPatientNumber = 1000;
+        for (final patient in patients) {
+          final id = patient['id']?.toString() ?? '';
+          if (id.startsWith('PT-')) {
+            final number = int.tryParse(id.substring(3));
+            if (number != null && number > highestPatientNumber) {
+              highestPatientNumber = number;
+            }
+          }
+        }
+        final savedNextPatientNumber = d['nextPatientNumber'];
+        _nextPatientNumber =
+            savedNextPatientNumber is int &&
+                savedNextPatientNumber > highestPatientNumber
+            ? savedNextPatientNumber
+            : highestPatientNumber + 1;
         diagnostics = (d['diagnostics'] as List? ?? [])
+            .map((x) => Map<String, dynamic>.from(x))
+            .toList();
+        billing = (d['billing'] as List? ?? [])
+            .map((x) => Map<String, dynamic>.from(x))
+            .toList();
+        final savedRates = d['roomDailyRates'];
+        if (savedRates is Map) {
+          for (final entry in savedRates.entries) {
+            final rate = entry.value;
+            if (rate is int && rate >= 0) {
+              roomDailyRates[entry.key.toString()] = rate;
+            }
+          }
+        }
+        changeHistory = (d['changeHistory'] as List? ?? [])
             .map((x) => Map<String, dynamic>.from(x))
             .toList();
         final saved = (d['rooms'] as List? ?? []).map(
@@ -140,7 +194,27 @@ class HospitalStore extends ChangeNotifier {
           if (idx >= 0) rooms[idx] = r;
         }
       }
-    } catch (_) {}
+    } catch (error) {
+      final recovered = await LocalDataProtection.restoreNewestValid(_file);
+      if (recovered) {
+        staff.clear();
+        patients.clear();
+        diagnostics.clear();
+        billing.clear();
+        changeHistory.clear();
+        rooms.clear();
+        _recoveryHash = null;
+        _recoverySalt = null;
+        _seedRooms();
+        await _load(recoveredFromBackup: true);
+        return;
+      }
+      storageError =
+          'The hospital data file could not be read, and no valid backup was found. The original file was left untouched. Details: $error';
+      loaded = true;
+      notifyListeners();
+      return;
+    }
     for (final account in staff) {
       if (account['email'] is String) {
         account['email'] = (account['email'] as String).trim().toLowerCase();
@@ -159,8 +233,45 @@ class HospitalStore extends ChangeNotifier {
       _recoveryHash = credential['hash'];
       recoveryCodeToShow = code;
     }
+    _lastSavedRecords = _captureRecords();
     loaded = true;
-    await _writeData();
+    if (restoredDuringLoad) {
+      changeHistory.insert(0, {
+        'time': DateTime.now().toIso8601String(),
+        'actor': 'System',
+        'role': 'System',
+        'entity': 'System data',
+        'recordId': 'hospital_data.json',
+        'action': 'Recovered from backup',
+        'before': null,
+        'after': null,
+      });
+    }
+    try {
+      await _writeData(trackChanges: false);
+    } catch (error) {
+      storageError = 'Could not safely save hospital data: $error';
+    }
+    notifyListeners();
+  }
+
+  Future<void> _resetAndReload() async {
+    final signedInId = user?['id']?.toString();
+    user = null;
+    loaded = false;
+    storageError = null;
+    staff.clear();
+    patients.clear();
+    diagnostics.clear();
+    billing.clear();
+    changeHistory.clear();
+    rooms.clear();
+    _recoveryHash = null;
+    _recoverySalt = null;
+    _seedRooms();
+    await _load();
+    await securityLab.reloadFromDisk();
+    user = staff.where((x) => x['id']?.toString() == signedInId).firstOrNull;
     notifyListeners();
   }
 
@@ -169,18 +280,179 @@ class HospitalStore extends ChangeNotifier {
     notifyListeners();
   }
 
-  Future<void> _writeData() async {
-    await _file.writeAsString(
-      jsonEncode({
-        'staff': staff,
-        'patients': patients,
-        'rooms': rooms,
-        'diagnostics': diagnostics,
-        'recoveryHash': _recoveryHash,
-        'recoverySalt': _recoverySalt,
-      }),
-      flush: true,
+  Future<bool> createManualBackup() async {
+    if (user == null ||
+        !authorize('data.backup.manage', 'Create full data backup')) {
+      return false;
+    }
+    await LocalDataProtection.createManualBackup([_file, securityLab.dataFile]);
+    return true;
+  }
+
+  Future<String?> setExternalBackupPath(String path) async {
+    if (user == null ||
+        !authorize('data.backup.manage', 'Configure external backup folder')) {
+      return 'Admin permission is required.';
+    }
+    try {
+      await LocalDataProtection.setExternalBackupPath(path);
+      return null;
+    } catch (error) {
+      return 'Could not use that folder: $error';
+    }
+  }
+
+  Future<String?> restoreBackup(BackupSnapshot snapshot) async {
+    if (user == null ||
+        !authorize('data.backup.manage', 'Restore hospital data backup')) {
+      return 'Admin permission is required.';
+    }
+    final actorName = user?['name']?.toString() ?? 'Admin';
+    final actorId = user?['id']?.toString() ?? 'unknown';
+    try {
+      await LocalDataProtection.restoreBackupSet(snapshot.directory, [
+        _file,
+        securityLab.dataFile,
+      ]);
+      await _resetAndReload();
+      changeHistory.insert(0, {
+        'time': DateTime.now().toIso8601String(),
+        'actor': actorName,
+        'actorId': actorId,
+        'role': 'Admin',
+        'entity': 'System data',
+        'recordId': snapshot.directory.path,
+        'action': 'Restored backup',
+        'before': null,
+        'after': null,
+      });
+      await _writeData(trackChanges: false);
+      notifyListeners();
+      return null;
+    } catch (error) {
+      return 'Restore failed: $error';
+    }
+  }
+
+  Future<void> _writeData({bool trackChanges = true}) {
+    final operation = _dataWriteQueue.then(
+      (_) => _writeDataNow(trackChanges: trackChanges),
     );
+    _dataWriteQueue = operation.catchError((_) {});
+    return operation;
+  }
+
+  Future<void> _writeDataNow({required bool trackChanges}) async {
+    final newHistory = trackChanges ? _findChanges() : <Map<String, dynamic>>[];
+    final previousHistory = List<Map<String, dynamic>>.from(changeHistory);
+    if (newHistory.isNotEmpty) {
+      changeHistory.insertAll(0, newHistory);
+      if (changeHistory.length > 1000) {
+        changeHistory.removeRange(1000, changeHistory.length);
+      }
+    }
+    final contents = jsonEncode({
+      'staff': staff,
+      'patients': patients,
+      'nextPatientNumber': _nextPatientNumber,
+      'rooms': rooms,
+      'diagnostics': diagnostics,
+      'billing': billing,
+      'roomDailyRates': roomDailyRates,
+      'changeHistory': changeHistory,
+      'recoveryHash': _recoveryHash,
+      'recoverySalt': _recoverySalt,
+    });
+    try {
+      await LocalDataProtection.writeJson(
+        _file,
+        contents,
+        relatedFiles: [securityLab.dataFile],
+      );
+      _lastSavedRecords = _captureRecords();
+    } catch (_) {
+      changeHistory = previousHistory;
+      storageError = 'Could not safely save hospital data. Further changes are paused until storage is checked.';
+      notifyListeners();
+      rethrow;
+    }
+  }
+
+  Map<String, Map<String, Map<String, dynamic>>> _captureRecords() {
+    final groups = <String, List<Map<String, dynamic>>>{
+      'staff': staff,
+      'patients': patients,
+      'rooms': rooms,
+      'diagnostics': diagnostics,
+      'billing': billing,
+    };
+    return {
+      for (final group in groups.entries)
+        group.key: {
+          for (var i = 0; i < group.value.length; i++)
+            _historyRecordId(group.key, group.value[i], i):
+                Map<String, dynamic>.from(group.value[i]),
+        },
+    };
+  }
+
+  String _historyRecordId(
+    String type,
+    Map<String, dynamic> record,
+    int index,
+  ) =>
+      record['id']?.toString() ??
+      (type == 'billing'
+          ? record['patientId']?.toString() ?? 'billing-row-$index'
+          : type == 'diagnostics'
+          ? 'legacy-${record['patientId']}-${record['date']}-${record['test']}-$index'
+          : 'row-$index');
+
+  Map<String, dynamic> _safeHistoryRecord(Map<String, dynamic>? record) {
+    if (record == null) return {};
+    final safe = Map<String, dynamic>.from(record);
+    safe.removeWhere((key, _) {
+      final lower = key.toLowerCase();
+      return key.startsWith('_') ||
+          lower.contains('password') ||
+          lower.contains('recovery') ||
+          lower.contains('salt') ||
+          lower.contains('hash');
+    });
+    return safe;
+  }
+
+  List<Map<String, dynamic>> _findChanges() {
+    final current = _captureRecords();
+    final changes = <Map<String, dynamic>>[];
+    for (final type in current.keys) {
+      final oldRecords = _lastSavedRecords[type] ?? {};
+      final newRecords = current[type] ?? {};
+      final ids = {...oldRecords.keys, ...newRecords.keys};
+      for (final id in ids) {
+        final before = oldRecords[id];
+        final after = newRecords[id];
+        final beforeSafe = _safeHistoryRecord(before);
+        final afterSafe = _safeHistoryRecord(after);
+        if (jsonEncode(beforeSafe) == jsonEncode(afterSafe)) continue;
+        changes.add({
+          'time': DateTime.now().toIso8601String(),
+          'actor': user?['name']?.toString() ?? 'System',
+          'actorId': user?['id']?.toString() ?? 'system',
+          'role': role,
+          'entity': type,
+          'recordId': id,
+          'action': before == null
+              ? 'Created'
+              : after == null
+              ? 'Deleted'
+              : 'Updated',
+          'before': before == null ? null : beforeSafe,
+          'after': after == null ? null : afterSafe,
+        });
+      }
+    }
+    return changes;
   }
 
   Future<String> registerFirstAdmin(
@@ -199,8 +471,8 @@ class HospitalStore extends ChangeNotifier {
     final u = await _newAccount(name, email, password, 'Admin');
     personalRecoveryNumberToShow = u.remove('_recoveryNumberOnce');
     staff.add(u);
-    await _writeData();
     user = u;
+    await _writeData();
     recoveryCodeToShow = recoveryCode;
     return '';
   }
@@ -479,9 +751,11 @@ class HospitalStore extends ChangeNotifier {
         : 'patient.update.clinical';
     if (!authorize(permission, 'Save patient record')) return false;
     if (p['id'] == null || p['id'] == '') {
-      var n = 1001;
-      while (patients.any((x) => x['id'] == 'PT-$n')) n++;
-      p['id'] = 'PT-$n';
+      while (patients.any((x) => x['id'] == 'PT-$_nextPatientNumber')) {
+        _nextPatientNumber++;
+      }
+      p['id'] = 'PT-$_nextPatientNumber';
+      _nextPatientNumber++;
     }
     final i = patients.indexWhere((x) => x['id'] == p['id']);
     if (i < 0)
@@ -500,23 +774,226 @@ class HospitalStore extends ChangeNotifier {
 
   Future<bool> setRoom(
     Map<String, dynamic> room, {
+    String occupantType = 'patient',
     String? patient,
     String? patientId,
+    String? workerName,
+    String? workerId,
+    String? workerRole,
     String? staffName,
     String? reason,
   }) async {
     if (!authorize('room.update', 'Update room ${room['id']}')) return false;
+    final wasOccupied = room['occupied'] == true;
+    final oldPatientId = room['patientId']?.toString() ?? '';
+    final oldOccupantType = room['occupantType']?.toString() ?? 'patient';
+    if (wasOccupied && oldOccupantType == 'patient' && _isBillableRoom(room)) {
+      _closePatientStay(oldPatientId, room['id']?.toString() ?? '');
+    }
+    if (!wasOccupied && occupantType == 'patient' && _isBillableRoom(room)) {
+      final patientKey = patientId?.trim() ?? '';
+      final hasActiveStay = billing.any(
+        (record) =>
+            record['patientId']?.toString() == patientKey &&
+            (record['stays'] as List? ?? []).any(
+              (stay) => stay is Map && stay['endAt'] == null,
+            ),
+      );
+      if (patientKey.isNotEmpty && hasActiveStay) return false;
+    }
     room['occupied'] = !room['occupied'];
+    room['occupantType'] = room['occupied'] ? occupantType : 'patient';
     room['patient'] = room['occupied'] ? patient : '';
     room['patientId'] = room['occupied'] ? patientId : '';
+    room['workerName'] = room['occupied'] ? workerName : '';
+    room['workerId'] = room['occupied'] ? workerId : '';
+    room['workerRole'] = room['occupied'] ? workerRole : '';
     room['staff'] = room['occupied'] ? staffName : '';
     room['reason'] = room['occupied'] ? reason : '';
+    if (room['occupied'] == true &&
+        occupantType == 'patient' &&
+        _isBillableRoom(room)) {
+      _openPatientStay(patient?.trim() ?? '', patientId?.trim() ?? '', room);
+    }
     await save();
+    return true;
+  }
+
+  bool _isBillableRoom(Map<String, dynamic> room) =>
+      room['type'] == 'Patient Room' || room['type'] == 'Emergency Room';
+
+  Map<String, dynamic>? _billingRecord(String patientId) => billing
+      .where((record) => record['patientId']?.toString() == patientId)
+      .firstOrNull;
+
+  void _openPatientStay(
+    String patientName,
+    String patientId,
+    Map<String, dynamic> room,
+  ) {
+    if (patientId.isEmpty) return;
+    var record = _billingRecord(patientId);
+    if (record == null) {
+      record = {
+        'patientId': patientId,
+        'patientName': patientName,
+        'stays': <Map<String, dynamic>>[],
+        'payments': <Map<String, dynamic>>[],
+      };
+      billing.insert(0, record);
+    } else {
+      record['patientName'] = patientName;
+    }
+    final stays = (record['stays'] as List? ?? []).cast<Map<String, dynamic>>();
+    stays.add({
+      'roomId': room['id'],
+      'roomType': room['type'],
+      'startAt': DateTime.now().toIso8601String(),
+      'endAt': null,
+      'dailyRateCents': roomDailyRates[room['type']] ?? 0,
+    });
+    record['stays'] = stays;
+  }
+
+  void _closePatientStay(String patientId, String roomId) {
+    final record = _billingRecord(patientId);
+    if (record == null) return;
+    final stays = (record['stays'] as List? ?? []).cast<Map<String, dynamic>>();
+    final active = stays
+        .where((stay) => stay['roomId'] == roomId && stay['endAt'] == null)
+        .firstOrNull;
+    if (active != null) active['endAt'] = DateTime.now().toIso8601String();
+  }
+
+  int billableDays(Map<String, dynamic> stay, {DateTime? at}) {
+    final start = DateTime.tryParse(stay['startAt']?.toString() ?? '');
+    if (start == null) return 0;
+    final finish =
+        DateTime.tryParse(stay['endAt']?.toString() ?? '') ??
+        at ??
+        DateTime.now();
+    final startDay = DateTime(start.year, start.month, start.day);
+    final finishDay = DateTime(finish.year, finish.month, finish.day);
+    return finishDay.difference(startDay).inDays.clamp(1, 1000000);
+  }
+
+  int accruedCents(Map<String, dynamic> record) =>
+      (record['stays'] as List? ?? []).whereType<Map>().fold<int>(
+        0,
+        (total, stay) =>
+            total +
+            billableDays(Map<String, dynamic>.from(stay)) *
+                ((stay['dailyRateCents'] as num?)?.toInt() ?? 0),
+      );
+
+  int paidCents(Map<String, dynamic> record) =>
+      (record['payments'] as List? ?? []).whereType<Map>().fold<int>(
+        0,
+        (total, payment) =>
+            total + ((payment['amountCents'] as num?)?.toInt() ?? 0),
+      );
+
+  Future<bool> recordPayment(
+    String patientId,
+    int amountCents,
+    String method,
+    String reference,
+  ) async {
+    if (!authorize('billing.manage', 'Record patient payment')) return false;
+    final record = _billingRecord(patientId);
+    if (record == null || amountCents <= 0) return false;
+    (record['payments'] as List).insert(0, {
+      'id': 'PAY-${DateTime.now().microsecondsSinceEpoch}',
+      'date': DateTime.now().toIso8601String(),
+      'amountCents': amountCents,
+      'method': method,
+      'reference': reference,
+      'recordedBy': user?['name'] ?? '',
+    });
+    await save();
+    return true;
+  }
+
+  Future<bool> updateDailyRates(Map<String, int> rates) async {
+    if (!authorize('billing.manage', 'Update room billing rates')) return false;
+    roomDailyRates = {...roomDailyRates, ...rates};
+    await save();
+    return true;
+  }
+
+  Future<bool> exportBillingCsv() async {
+    if (!authorize('billing.manage', 'Export patient billing sheet')) {
+      return false;
+    }
+    String cell(Object? value) =>
+        '"${(value ?? '').toString().replaceAll('"', '""')}"';
+    final rows = <List<Object?>>[
+      [
+        'Patient ID',
+        'Patient Name',
+        'Entry Type',
+        'Date',
+        'Room',
+        'Days',
+        'Daily Rate PHP',
+        'Accrued PHP',
+        'Paid PHP',
+        'Balance PHP',
+        'Method',
+        'Reference',
+        'Recorded By',
+      ],
+    ];
+    for (final record in billing) {
+      final stays = (record['stays'] as List? ?? []).whereType<Map>();
+      final payments = (record['payments'] as List? ?? []).whereType<Map>();
+      for (final stay in stays) {
+        final rate = ((stay['dailyRateCents'] as num?)?.toInt() ?? 0);
+        final days = billableDays(Map<String, dynamic>.from(stay));
+        rows.add([
+          record['patientId'],
+          record['patientName'],
+          'Room stay',
+          '${stay['startAt']} → ${stay['endAt'] ?? 'Active'}',
+          stay['roomId'],
+          days,
+          (rate / 100).toStringAsFixed(2),
+          ((rate * days) / 100).toStringAsFixed(2),
+          '',
+          '',
+          '',
+          '',
+          '',
+        ]);
+      }
+      for (final payment in payments) {
+        rows.add([
+          record['patientId'],
+          record['patientName'],
+          'Payment',
+          payment['date'],
+          '',
+          '',
+          '',
+          '',
+          (((payment['amountCents'] as num?)?.toInt() ?? 0) / 100)
+              .toStringAsFixed(2),
+          ((accruedCents(record) - paidCents(record)) / 100).toStringAsFixed(2),
+          payment['method'],
+          payment['reference'],
+          payment['recordedBy'],
+        ]);
+      }
+    }
+    final csv = rows.map((row) => row.map(cell).join(',')).join('\n');
+    await File('${Directory.current.path}${Platform.pathSeparator}billing.csv')
+        .writeAsString(csv, flush: true);
     return true;
   }
 
   Future<bool> addDiagnostic(Map<String, dynamic> d) async {
     if (!authorize('diagnostics.create', 'Add diagnostic result')) return false;
+    d['id'] = 'DX-${DateTime.now().microsecondsSinceEpoch}';
     d['date'] = DateTime.now().toIso8601String().substring(0, 10);
     diagnostics.insert(0, d);
     await save();
@@ -549,7 +1026,7 @@ class HospitalStore extends ChangeNotifier {
               .join('\n'),
     );
     await File('$root/rooms.csv').writeAsString(
-      'Room,Type,Status,Patient,Patient ID,Attending staff,Reason\n' +
+      'Room,Type,Status,Occupant type,Patient,Patient ID,Worker,Worker ID,Worker role,Assigned by,Reason\n' +
           rooms
               .map(
                 (r) =>
@@ -557,8 +1034,12 @@ class HospitalStore extends ChangeNotifier {
                           r['id'],
                           r['type'],
                           r['occupied'] ? 'Occupied' : 'Available',
+                          r['occupantType'] ?? 'patient',
                           r['patient'],
                           r['patientId'],
+                          r['workerName'],
+                          r['workerId'],
+                          r['workerRole'],
                           r['staff'],
                           r['reason'],
                         ]
@@ -664,9 +1145,47 @@ class _GateState extends State<Gate> {
     animation: s,
     builder: (c, _) => !s.loaded
         ? const Scaffold(body: Center(child: CircularProgressIndicator()))
+        : s.storageError != null
+        ? StorageRecoveryNotice(message: s.storageError!)
         : s.user == null
         ? Auth(store: s)
         : Shell(store: s),
+  );
+}
+
+class StorageRecoveryNotice extends StatelessWidget {
+  final String message;
+  const StorageRecoveryNotice({super.key, required this.message});
+
+  @override
+  Widget build(BuildContext context) => Scaffold(
+    body: Center(
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 560),
+        child: Padding(
+          padding: const EdgeInsets.all(28),
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const Icon(Icons.warning_amber_rounded, color: red, size: 42),
+              const SizedBox(height: 14),
+              const Text(
+                'Hospital data needs recovery',
+                style: TextStyle(fontSize: 21, fontWeight: FontWeight.bold),
+              ),
+              const SizedBox(height: 12),
+              Text(message, textAlign: TextAlign.center),
+              const SizedBox(height: 12),
+              Text(
+                'The app paused further changes to protect saved data. Check the file and backups under ${LocalDataProtection.localBackupRoot.path}, and check available disk space before reopening.',
+                textAlign: TextAlign.center,
+                style: const TextStyle(color: muted),
+              ),
+            ],
+          ),
+        ),
+      ),
+    ),
   );
 }
 
@@ -1135,6 +1654,8 @@ class Shell extends StatelessWidget {
       if (canReadDiagnostics) 'Diagnostics',
       if (store.admin) 'Staff',
       if (canOpenSecurityLab) 'Security Lab',
+      if (store.admin) 'Backups & history',
+      if (store.admin) 'Billing',
     ];
     final icons = [
       Icons.grid_view,
@@ -1143,6 +1664,8 @@ class Shell extends StatelessWidget {
       if (canReadDiagnostics) Icons.biotech_outlined,
       if (store.admin) Icons.badge_outlined,
       if (canOpenSecurityLab) Icons.security_outlined,
+      if (store.admin) Icons.backup_outlined,
+      if (store.admin) Icons.receipt_long_outlined,
     ];
     return LayoutBuilder(
       builder: (context, box) {
@@ -1299,9 +1822,595 @@ class Shell extends StatelessWidget {
       if (store.admin) StaffPage(store: store),
       if (store.securityLab.hasPermission(store.role, 'security.access'))
         SecurityLabPage(state: store.securityLab, authorize: store.authorize),
+      if (store.admin) DataProtectionPage(store: store),
+      if (store.admin) BillingPage(store: store),
     ];
     return pages[store.page.clamp(0, pages.length - 1)];
   }
+}
+
+class BillingPage extends StatefulWidget {
+  final HospitalStore store;
+  const BillingPage({super.key, required this.store});
+
+  @override
+  State<BillingPage> createState() => _BillingPageState();
+}
+
+class _BillingPageState extends State<BillingPage> {
+  late final TextEditingController patientRate;
+  late final TextEditingController emergencyRate;
+
+  @override
+  void initState() {
+    super.initState();
+    patientRate = TextEditingController(
+      text: _fromCents(widget.store.roomDailyRates['Patient Room'] ?? 0),
+    );
+    emergencyRate = TextEditingController(
+      text: _fromCents(widget.store.roomDailyRates['Emergency Room'] ?? 0),
+    );
+  }
+
+  @override
+  void dispose() {
+    patientRate.dispose();
+    emergencyRate.dispose();
+    super.dispose();
+  }
+
+  String _fromCents(int cents) => (cents / 100).toStringAsFixed(2);
+  String _money(int cents) => '₱${_fromCents(cents)}';
+
+  int? _toCents(String value) {
+    final amount = double.tryParse(value.trim().replaceAll(',', ''));
+    if (amount == null || amount < 0) return null;
+    return (amount * 100).round();
+  }
+
+  Future<void> _saveRates() async {
+    final regular = _toCents(patientRate.text);
+    final emergency = _toCents(emergencyRate.text);
+    if (regular == null || emergency == null) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        const SnackBar(content: Text('Enter valid non-negative peso rates.')),
+      );
+      return;
+    }
+    final saved = await widget.store.updateDailyRates({
+      'Patient Room': regular,
+      'Emergency Room': emergency,
+    });
+    if (mounted) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(
+          content: Text(
+            saved ? 'Rates saved for future stays.' : 'Rate update denied.',
+          ),
+        ),
+      );
+    }
+  }
+
+  Future<void> _recordPayment(Map<String, dynamic> record) async {
+    final amount = TextEditingController();
+    final reference = TextEditingController();
+    var method = 'Cash';
+    final ok = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => StatefulBuilder(
+        builder: (dialogContext, refresh) => AlertDialog(
+          title: Text('Record payment · ${record['patientId']}'),
+          content: SizedBox(
+            width: 360,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              children: [
+                Text(
+                  'Current balance: ${_money(widget.store.accruedCents(record) - widget.store.paidCents(record))}',
+                ),
+                const SizedBox(height: 12),
+                TextField(
+                  controller: amount,
+                  keyboardType: const TextInputType.numberWithOptions(
+                    decimal: true,
+                  ),
+                  decoration: decoration('Amount in PHP'),
+                ),
+                const SizedBox(height: 10),
+                DropdownButtonFormField<String>(
+                  initialValue: method,
+                  decoration: decoration('Payment method'),
+                  items:
+                      const [
+                            'Cash',
+                            'Card',
+                            'Bank transfer',
+                            'Insurance',
+                            'Other',
+                          ]
+                          .map(
+                            (value) => DropdownMenuItem(
+                              value: value,
+                              child: Text(value),
+                            ),
+                          )
+                          .toList(),
+                  onChanged: (value) => refresh(() => method = value ?? 'Cash'),
+                ),
+                const SizedBox(height: 10),
+                TextField(
+                  controller: reference,
+                  decoration: decoration('Receipt / reference (optional)'),
+                ),
+              ],
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(dialogContext, false),
+              child: const Text('Cancel'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(dialogContext, true),
+              child: const Text('Save payment'),
+            ),
+          ],
+        ),
+      ),
+    );
+    if (ok == true) {
+      final cents = _toCents(amount.text);
+      if (cents == null || cents == 0) {
+        if (mounted) {
+          ScaffoldMessenger.of(context).showSnackBar(
+            const SnackBar(
+              content: Text('Enter a payment amount greater than zero.'),
+            ),
+          );
+        }
+      } else {
+        await widget.store.recordPayment(
+          record['patientId'].toString(),
+          cents,
+          method,
+          reference.text.trim(),
+        );
+      }
+    }
+    amount.dispose();
+    reference.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    final store = widget.store;
+    final rows = store.billing;
+    return Column(
+      crossAxisAlignment: CrossAxisAlignment.start,
+      children: [
+        heading(
+          'Patient billing',
+          'Room stay charges, payments, and outstanding balances',
+          actions: [
+            OutlinedButton.icon(
+              onPressed: () async {
+                final saved = await store.exportBillingCsv();
+                if (context.mounted) {
+                  ScaffoldMessenger.of(context).showSnackBar(
+                    SnackBar(
+                      content: Text(
+                        saved
+                            ? 'billing.csv exported beside the app.'
+                            : 'Billing export denied and recorded.',
+                      ),
+                    ),
+                  );
+                }
+              },
+              icon: const Icon(Icons.download_outlined),
+              label: const Text('Export billing sheet'),
+            ),
+          ],
+        ),
+        Container(
+          padding: const EdgeInsets.all(16),
+          decoration: box(),
+          child: Wrap(
+            spacing: 12,
+            runSpacing: 10,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            children: [
+              SizedBox(
+                width: 180,
+                child: TextField(
+                  controller: patientRate,
+                  keyboardType: const TextInputType.numberWithOptions(
+                    decimal: true,
+                  ),
+                  decoration: decoration('Patient room · PHP/day'),
+                ),
+              ),
+              SizedBox(
+                width: 180,
+                child: TextField(
+                  controller: emergencyRate,
+                  keyboardType: const TextInputType.numberWithOptions(
+                    decimal: true,
+                  ),
+                  decoration: decoration('Emergency · PHP/day'),
+                ),
+              ),
+              FilledButton(
+                onPressed: _saveRates,
+                child: const Text('Save rates'),
+              ),
+            ],
+          ),
+        ),
+        const SizedBox(height: 8),
+        const Text(
+          'Rates apply to new patient stays. A stay is billed by calendar day, with a one-day minimum. Vacating a billable room closes the stay.',
+          style: TextStyle(color: muted, fontSize: 12),
+        ),
+        const SizedBox(height: 12),
+        Expanded(
+          child: rows.isEmpty
+              ? empty(
+                  'No billable stays yet. Assign a patient with a Patient ID to a patient or emergency room.',
+                )
+              : ListView.separated(
+                  itemCount: rows.length,
+                  separatorBuilder: (_, _) => const SizedBox(height: 8),
+                  itemBuilder: (context, index) {
+                    final record = rows[index];
+                    final accrued = store.accruedCents(record);
+                    final paid = store.paidCents(record);
+                    final stays = (record['stays'] as List? ?? [])
+                        .whereType<Map>()
+                        .toList();
+                    final payments = (record['payments'] as List? ?? [])
+                        .whereType<Map>()
+                        .toList();
+                    final active = stays.any((stay) => stay['endAt'] == null);
+                    return Container(
+                      decoration: box(),
+                      child: ExpansionTile(
+                        title: Text(
+                          '${record['patientName']} · ${record['patientId']}',
+                          style: const TextStyle(fontWeight: FontWeight.w700),
+                        ),
+                        subtitle: Text(
+                          '${active ? 'Admitted' : 'Discharged'} · Accrued ${_money(accrued)} · Paid ${_money(paid)} · Balance ${_money(accrued - paid)}',
+                        ),
+                        trailing: IconButton(
+                          tooltip: 'Record payment',
+                          onPressed: () => _recordPayment(record),
+                          icon: const Icon(Icons.add_card_outlined, color: red),
+                        ),
+                        childrenPadding: const EdgeInsets.fromLTRB(
+                          16,
+                          0,
+                          16,
+                          14,
+                        ),
+                        children: [
+                          for (final stay in stays)
+                            ListTile(
+                              dense: true,
+                              contentPadding: EdgeInsets.zero,
+                              title: Text(
+                                '${stay['roomId']} · ${stay['roomType']} · ${store.billableDays(Map<String, dynamic>.from(stay))} day(s)',
+                              ),
+                              subtitle: Text(
+                                '${stay['startAt']}${stay['endAt'] == null ? ' · active' : ' → ${stay['endAt']}'} · ${_money((stay['dailyRateCents'] as num?)?.toInt() ?? 0)}/day',
+                              ),
+                            ),
+                          if (payments.isNotEmpty) const Divider(),
+                          for (final payment in payments)
+                            ListTile(
+                              dense: true,
+                              contentPadding: EdgeInsets.zero,
+                              leading: const Icon(Icons.payments_outlined),
+                              title: Text(
+                                '${_money((payment['amountCents'] as num?)?.toInt() ?? 0)} · ${payment['method']}',
+                              ),
+                              subtitle: Text(
+                                '${payment['date']} · ${payment['recordedBy']}${(payment['reference']?.toString() ?? '').isEmpty ? '' : ' · Ref ${payment['reference']}'}',
+                              ),
+                            ),
+                        ],
+                      ),
+                    );
+                  },
+                ),
+        ),
+      ],
+    );
+  }
+}
+
+class DataProtectionPage extends StatefulWidget {
+  final HospitalStore store;
+  const DataProtectionPage({super.key, required this.store});
+
+  @override
+  State<DataProtectionPage> createState() => _DataProtectionPageState();
+}
+
+class _DataProtectionPageState extends State<DataProtectionPage> {
+  final externalPath = TextEditingController();
+  List<BackupSnapshot> snapshots = [];
+  bool busy = false;
+  String? pageError;
+
+  @override
+  void initState() {
+    super.initState();
+    _refresh();
+  }
+
+  @override
+  void dispose() {
+    externalPath.dispose();
+    super.dispose();
+  }
+
+  Future<void> _refresh() async {
+    final path = await LocalDataProtection.externalBackupPath();
+    final entries = await LocalDataProtection.listBackupSets();
+    if (!mounted) return;
+    setState(() {
+      externalPath.text = path ?? '';
+      snapshots = entries;
+    });
+  }
+
+  void _notify(String message) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context)
+        .showSnackBar(SnackBar(content: Text(message)));
+  }
+
+  Future<void> _saveExternalPath() async {
+    setState(() => busy = true);
+    final error = await widget.store.setExternalBackupPath(externalPath.text);
+    if (!mounted) return;
+    setState(() {
+      busy = false;
+      pageError = error;
+    });
+    if (error == null) {
+      _notify(
+        externalPath.text.trim().isEmpty
+            ? 'External backup location cleared.'
+            : 'External backup location saved.',
+      );
+    }
+  }
+
+  Future<void> _createBackup() async {
+    setState(() => busy = true);
+    try {
+      final created = await widget.store.createManualBackup();
+      await _refresh();
+      if (mounted) {
+        _notify(
+          created
+              ? (LocalDataProtection.lastWarning ??
+                    'Backup created. Keep a copy outside this PC for disaster recovery.')
+              : 'Backup permission denied and recorded.',
+        );
+      }
+    } catch (error) {
+      if (mounted) setState(() => pageError = error.toString());
+    }
+    if (mounted) setState(() => busy = false);
+  }
+
+  Future<void> _restore(BackupSnapshot snapshot) async {
+    final approved = await showDialog<bool>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: const Text('Restore this backup?'),
+        content: Text(
+          'This replaces the current hospital and security lab files with the saved version from ${snapshot.createdAt.toLocal()}. The current files will first be backed up.',
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext, false),
+            child: const Text('Cancel'),
+          ),
+          FilledButton(
+            onPressed: () => Navigator.pop(dialogContext, true),
+            child: const Text('Restore'),
+          ),
+        ],
+      ),
+    );
+    if (approved != true || !mounted) return;
+    setState(() => busy = true);
+    final error = await widget.store.restoreBackup(snapshot);
+    if (!mounted) return;
+    setState(() {
+      busy = false;
+      pageError = error;
+    });
+    if (error == null && widget.store.user != null) {
+      _notify('Backup restored.');
+      await _refresh();
+    }
+  }
+
+  Future<void> _showHistoryDetails(Map<String, dynamic> event) async {
+    await showDialog<void>(
+      context: context,
+      builder: (dialogContext) => AlertDialog(
+        title: Text('${event['action']} · ${event['entity']}'),
+        content: SizedBox(
+          width: 500,
+          child: SingleChildScrollView(
+            child: SelectableText(
+              'Record: ${event['recordId']}\n'
+              'Actor: ${event['actor']} (${event['role']})\n'
+              'Time: ${event['time']}\n\n'
+              'Before:\n${const JsonEncoder.withIndent('  ').convert(event['before'])}\n\n'
+              'After:\n${const JsonEncoder.withIndent('  ').convert(event['after'])}',
+            ),
+          ),
+        ),
+        actions: [
+          TextButton(
+            onPressed: () => Navigator.pop(dialogContext),
+            child: const Text('Close'),
+          ),
+        ],
+      ),
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) => ListView(
+    children: [
+      heading(
+        'Backups & history',
+        'Automatic local snapshots, optional external copies, and record change history',
+      ),
+      if (pageError != null ||
+          widget.store.securityLab.storageWarning != null ||
+          LocalDataProtection.lastWarning != null)
+        Container(
+          margin: const EdgeInsets.only(bottom: 12),
+          padding: const EdgeInsets.all(12),
+          decoration: BoxDecoration(
+            color: const Color(0xfffff3e0),
+            borderRadius: BorderRadius.circular(10),
+          ),
+          child: Text(
+            pageError ??
+                widget.store.securityLab.storageWarning ??
+                LocalDataProtection.lastWarning!,
+            style: const TextStyle(color: ink),
+          ),
+        ),
+      Container(
+        padding: const EdgeInsets.all(16),
+        decoration: box(),
+        child: Column(
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            const Text(
+              'Off-device backup location',
+              style: TextStyle(fontWeight: FontWeight.w700),
+            ),
+            const SizedBox(height: 8),
+            TextField(
+              controller: externalPath,
+              decoration: decoration(
+                r'Folder path, for example E:\CarelineBackups or an approved synced folder',
+              ),
+            ),
+            const SizedBox(height: 8),
+            const Text(
+              'The app keeps up to 50 rolling snapshots locally and mirrors them to this folder when configured. Use an external drive or approved cloud-synced folder; a second folder on the same disk does not protect against PC loss.',
+              style: TextStyle(fontSize: 12, color: muted),
+            ),
+            const SizedBox(height: 12),
+            Wrap(
+              spacing: 8,
+              runSpacing: 8,
+              children: [
+                OutlinedButton(
+                  onPressed: busy ? null : _saveExternalPath,
+                  child: const Text('Save location'),
+                ),
+                FilledButton.icon(
+                  onPressed: busy ? null : _createBackup,
+                  icon: const Icon(Icons.backup_outlined),
+                  label: const Text('Create backup now'),
+                ),
+                TextButton.icon(
+                  onPressed: busy ? null : _refresh,
+                  icon: const Icon(Icons.refresh),
+                  label: const Text('Refresh'),
+                ),
+              ],
+            ),
+            const SizedBox(height: 6),
+            Text(
+              'Local backups: ${LocalDataProtection.localBackupRoot.path}',
+              style: const TextStyle(fontSize: 11, color: muted),
+            ),
+          ],
+        ),
+      ),
+      const SizedBox(height: 20),
+      sectionTitle('Available snapshots'),
+      const SizedBox(height: 8),
+      if (snapshots.isEmpty)
+        const Text('No backups yet. Create one to start a restore point.')
+      else
+        for (final snapshot in snapshots)
+          Container(
+            margin: const EdgeInsets.only(bottom: 8),
+            padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 8),
+            decoration: box(),
+            child: Row(
+              children: [
+                const Icon(Icons.history, color: red),
+                const SizedBox(width: 10),
+                Expanded(
+                  child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                      Text(
+                        snapshot.createdAt.toLocal().toString(),
+                        style: const TextStyle(fontWeight: FontWeight.w600),
+                      ),
+                      Text(
+                        snapshot.external ? 'External copy' : 'This PC',
+                        style: const TextStyle(fontSize: 12, color: muted),
+                      ),
+                    ],
+                  ),
+                ),
+                TextButton(
+                  onPressed: busy ? null : () => _restore(snapshot),
+                  child: const Text('Restore'),
+                ),
+              ],
+            ),
+          ),
+      const SizedBox(height: 20),
+      sectionTitle('Recent record changes'),
+      const SizedBox(height: 8),
+      if (widget.store.changeHistory.isEmpty)
+        const Text('No record changes have been logged yet.')
+      else
+        for (final event in widget.store.changeHistory.take(50))
+          ListTile(
+            contentPadding: const EdgeInsets.symmetric(horizontal: 8),
+            title: Text(
+              '${event['action']} ${event['entity']} · ${event['recordId']}',
+              maxLines: 1,
+              overflow: TextOverflow.ellipsis,
+            ),
+            subtitle: Text(
+              '${event['time']} · ${event['actor']} (${event['role']})',
+            ),
+            trailing: IconButton(
+              tooltip: 'View change details',
+              onPressed: () => _showHistoryDetails(event),
+              icon: const Icon(Icons.visibility_outlined),
+            ),
+          ),
+      const SizedBox(height: 10),
+      const Text(
+        'Backups and history are local files. Back up to a separate device or approved off-site location and test restoring it. This prototype is for synthetic data only.',
+        style: TextStyle(fontSize: 12, color: muted),
+      ),
+    ],
+  );
 }
 
 class Overview extends StatelessWidget {
@@ -1553,11 +2662,13 @@ class _RoomsPageState extends State<RoomsPage> {
                     const Spacer(),
                     if (occupied)
                       Text(
-                        widget.store.securityLab.hasPermission(
-                              widget.store.role,
-                              'patient.read.basic',
-                            )
-                            ? '${r['patient']} · ${r['patientId']}'
+                        (r['occupantType']?.toString() ?? 'patient') == 'worker'
+                            ? 'Worker: ${r['workerName']} · ${r['workerRole']} · ${r['workerId']}'
+                            : widget.store.securityLab.hasPermission(
+                                widget.store.role,
+                                'patient.read.basic',
+                              )
+                            ? 'Patient: ${r['patient']} · ${r['patientId']}'
                             : 'Patient details restricted',
                         maxLines: 1,
                         overflow: TextOverflow.ellipsis,
@@ -1597,44 +2708,200 @@ class _RoomsPageState extends State<RoomsPage> {
   }
 
   Future<bool?> _occupy(BuildContext c, Map<String, dynamic> r) async {
-    final n = TextEditingController(),
-        id = TextEditingController(),
-        reason = TextEditingController();
-    String staff = widget.store.user?['name'] ?? '';
+    final patientName = TextEditingController();
+    final patientId = TextEditingController();
+    final reason = TextEditingController();
+    var occupantType = 'patient';
+    var selectedPatientId = '';
+    final workers = widget.store.staff;
+    final patients = widget.store.patients;
+    String? workerId = workers.isEmpty ? null : workers.first['id']?.toString();
     final ok = await showDialog<bool>(
       context: c,
-      builder: (ctx) => AlertDialog(
-        title: Text('Occupy ${r['id']}'),
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            TextField(controller: n, decoration: decoration('Patient name')),
-            TextField(controller: id, decoration: decoration('Patient ID')),
-            TextField(controller: reason, decoration: decoration('Reason')),
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDialogState) => AlertDialog(
+          title: Text('Occupy ${r['id']}'),
+          content: SizedBox(
+            width: 380,
+            child: SingleChildScrollView(
+              child: Column(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  DropdownButtonFormField<String>(
+                    initialValue: occupantType,
+                    decoration: decoration('Assign this room to'),
+                    items: const [
+                      DropdownMenuItem(
+                        value: 'patient',
+                        child: Text('Patient'),
+                      ),
+                      DropdownMenuItem(
+                        value: 'worker',
+                        child: Text('Staff worker'),
+                      ),
+                    ],
+                    onChanged: (value) =>
+                        setDialogState(() => occupantType = value ?? 'patient'),
+                  ),
+                  const SizedBox(height: 10),
+                  if (occupantType == 'patient') ...[
+                    if (patients.isNotEmpty)
+                      DropdownButtonFormField<String>(
+                        initialValue: selectedPatientId,
+                        decoration: decoration('Select a registered patient'),
+                        items: [
+                          const DropdownMenuItem<String>(
+                            value: '',
+                            child: Text('Enter patient details manually'),
+                          ),
+                          ...patients.map(
+                            (patient) => DropdownMenuItem<String>(
+                              value: patient['id']?.toString() ?? '',
+                              child: Text(
+                                '${patient['name']} · ${patient['id']}',
+                                overflow: TextOverflow.ellipsis,
+                              ),
+                            ),
+                          ),
+                        ],
+                        onChanged: (value) {
+                          setDialogState(() {
+                            selectedPatientId = value ?? '';
+                            final patient = patients
+                                .where(
+                                  (x) =>
+                                      x['id']?.toString() == selectedPatientId,
+                                )
+                                .firstOrNull;
+                            patientName.text =
+                                patient?['name']?.toString() ?? '';
+                            patientId.text = selectedPatientId;
+                          });
+                        },
+                      ),
+                    if (patients.isEmpty)
+                      const Padding(
+                        padding: EdgeInsets.only(bottom: 8),
+                        child: Text(
+                          'No patient records yet. Enter the details below or add a patient in Patient Records.',
+                          style: TextStyle(fontSize: 12, color: muted),
+                        ),
+                      ),
+                    TextField(
+                      controller: patientName,
+                      decoration: decoration('Patient name'),
+                      onChanged: (_) => setDialogState(() {}),
+                    ),
+                    TextField(
+                      controller: patientId,
+                      decoration: decoration(
+                        'Patient ID (select an existing ID or type one)',
+                      ),
+                    ),
+                    if (r['type'] == 'Patient Room' ||
+                        r['type'] == 'Emergency Room')
+                      const Align(
+                        alignment: Alignment.centerLeft,
+                        child: Padding(
+                          padding: EdgeInsets.only(top: 6),
+                          child: Text(
+                            'A patient ID is required to track room charges.',
+                            style: TextStyle(fontSize: 11, color: muted),
+                          ),
+                        ),
+                      ),
+                  ] else if (workers.isEmpty)
+                    const Padding(
+                      padding: EdgeInsets.all(12),
+                      child: Text(
+                        'Add a staff account before assigning a room to a worker.',
+                      ),
+                    )
+                  else
+                    DropdownButtonFormField<String>(
+                      initialValue: workerId,
+                      decoration: decoration('Select staff worker'),
+                      items: workers
+                          .map(
+                            (worker) => DropdownMenuItem<String>(
+                              value: worker['id'].toString(),
+                              child: Text(
+                                '${worker['name']} · ${worker['role']} (${worker['id']})',
+                                overflow: TextOverflow.ellipsis,
+                              ),
+                            ),
+                          )
+                          .toList(),
+                      onChanged: (value) =>
+                          setDialogState(() => workerId = value),
+                    ),
+                  const SizedBox(height: 10),
+                  TextField(
+                    controller: reason,
+                    decoration: decoration(
+                      occupantType == 'patient'
+                          ? 'Reason for occupancy'
+                          : 'Work purpose / reason',
+                    ),
+                    maxLines: 2,
+                  ),
+                ],
+              ),
+            ),
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, false),
+              child: const Text('Cancel'),
+            ),
+            FilledButton(
+              onPressed: occupantType == 'patient'
+                  ? (patientName.text.trim().isEmpty ||
+                            ((r['type'] == 'Patient Room' ||
+                                    r['type'] == 'Emergency Room') &&
+                                patientId.text.trim().isEmpty)
+                        ? null
+                        : () => Navigator.pop(ctx, true))
+                  : (workerId == null ? null : () => Navigator.pop(ctx, true)),
+              child: const Text('Confirm'),
+            ),
           ],
         ),
-        actions: [
-          TextButton(
-            onPressed: () => Navigator.pop(ctx, false),
-            child: const Text('Cancel'),
-          ),
-          FilledButton(
-            onPressed: () => Navigator.pop(ctx, true),
-            child: const Text('Confirm'),
-          ),
-        ],
       ),
     );
-    if (ok == true && n.text.isNotEmpty) {
-      return widget.store.setRoom(
-        r,
-        patient: n.text,
-        patientId: id.text,
-        staffName: staff,
-        reason: reason.text,
-      );
+
+    var updated = false;
+    if (ok == true) {
+      if (occupantType == 'patient' && patientName.text.trim().isNotEmpty) {
+        updated = await widget.store.setRoom(
+          r,
+          occupantType: 'patient',
+          patient: patientName.text.trim(),
+          patientId: patientId.text.trim(),
+          staffName: widget.store.user?['name'] ?? '',
+          reason: reason.text.trim(),
+        );
+      } else if (occupantType == 'worker' && workerId != null) {
+        final worker = workers
+            .where((x) => x['id'].toString() == workerId)
+            .firstOrNull;
+        if (worker != null) {
+          updated = await widget.store.setRoom(
+            r,
+            occupantType: 'worker',
+            workerName: worker['name']?.toString() ?? '',
+            workerId: worker['id']?.toString() ?? '',
+            workerRole: worker['role']?.toString() ?? '',
+            staffName: widget.store.user?['name'] ?? '',
+            reason: reason.text.trim(),
+          );
+        }
+      }
     }
-    return null;
+    patientName.dispose();
+    patientId.dispose();
+    reason.dispose();
+    return ok == true ? updated : null;
   }
 }
 
@@ -1711,7 +2978,7 @@ Future<void> patientDialog(
   final med = TextEditingController(text: current?['medication']);
   final plan = TextEditingController(text: current?['plan']);
   String status = current?['status'] ?? 'Admitted';
-  await showDialog(
+  final savedPatientId = await showDialog<String>(
     context: c,
     builder: (ctx) => StatefulBuilder(
       builder: (ctx, set) => AlertDialog(
@@ -1725,6 +2992,17 @@ Future<void> patientDialog(
                   controller: name,
                   decoration: decoration('Patient name'),
                 ),
+                if (current == null)
+                  const Padding(
+                    padding: EdgeInsets.only(top: 6, bottom: 8),
+                    child: Align(
+                      alignment: Alignment.centerLeft,
+                      child: Text(
+                        'A unique Patient ID (PT-####) will be generated when you save.',
+                        style: TextStyle(fontSize: 12, color: muted),
+                      ),
+                    ),
+                  ),
                 TextField(controller: age, decoration: decoration('Age')),
                 TextField(controller: sex, decoration: decoration('Sex')),
                 if (s.clinical) ...[
@@ -1762,11 +3040,11 @@ Future<void> patientDialog(
           FilledButton(
             onPressed: () async {
               if (name.text.trim().isEmpty) return;
-              final saved = await s.patientSave({
+              final record = <String, dynamic>{
                 'id': current?['id'] ?? '',
-                'name': name.text,
-                'age': age.text,
-                'sex': sex.text,
+                'name': name.text.trim(),
+                'age': age.text.trim(),
+                'sex': sex.text.trim(),
                 'diagnosis': s.clinical
                     ? diag.text
                     : current?['diagnosis'] ?? '',
@@ -1779,7 +3057,8 @@ Future<void> patientDialog(
                     : current?['status'] ?? 'Admitted',
                 'vitals': current?['vitals'] ?? '',
                 'notes': current?['notes'] ?? '',
-              });
+              };
+              final saved = await s.patientSave(record);
               if (!saved) {
                 if (c.mounted)
                   ScaffoldMessenger.of(c).showSnackBar(
@@ -1789,7 +3068,7 @@ Future<void> patientDialog(
                   );
                 return;
               }
-              if (ctx.mounted) Navigator.pop(ctx);
+              if (ctx.mounted) Navigator.pop(ctx, record['id']?.toString());
             },
             child: const Text('Save'),
           ),
@@ -1797,6 +3076,15 @@ Future<void> patientDialog(
       ),
     ),
   );
+  if (current == null && savedPatientId != null && c.mounted) {
+    ScaffoldMessenger.of(c).showSnackBar(
+      SnackBar(
+        content: Text(
+          'Patient saved. Generated ID: $savedPatientId. Use it for room assignment and diagnostics.',
+        ),
+      ),
+    );
+  }
 }
 
 Future<void> nursingNoteDialog(

@@ -6,6 +6,8 @@ import 'dart:math';
 import 'package:cryptography/cryptography.dart';
 import 'package:flutter/material.dart';
 
+import 'local_data_protection.dart';
+
 const _labRed = Color(0xffc62828);
 const _labInk = Color(0xff171719);
 const _labMuted = Color(0xff77777d);
@@ -77,9 +79,11 @@ class SecurityLabState extends ChangeNotifier {
     'diagnostics.create': 'Add diagnostic results',
     'staff.manage': 'Create and manage staff accounts',
     'data.export': 'Export patient and room spreadsheets',
+    'billing.manage': 'View billing records and record payments',
     'account.profile.update': 'Update own account details',
     'account.password.change': 'Change own password',
     'account.recovery.rotate': 'Replace own recovery number',
+    'data.backup.manage': 'Manage local data backups and history',
     'security.access': 'Review access-control evidence',
     'security.soc': 'Review SOC events and incidents',
     'security.vulnerability': 'Review and patch lab findings',
@@ -96,6 +100,7 @@ class SecurityLabState extends ChangeNotifier {
       'room.view',
       'room.update',
       'diagnostics.create',
+      'diagnostics.view',
       'account.profile.update',
       'account.password.change',
       'account.recovery.rotate',
@@ -172,6 +177,7 @@ class SecurityLabState extends ChangeNotifier {
   int? lastRpoSeconds;
   bool lost = false;
   String? lossAt;
+  String? storageWarning;
   late final Future<void> ready;
   SecurityLabState() {
     ready = _load();
@@ -180,12 +186,31 @@ class SecurityLabState extends ChangeNotifier {
   File get _file => File(
     '${Directory.current.path}${Platform.pathSeparator}security_lab_demo.json',
   );
+  File get dataFile => _file;
 
   Future<void> _load() async {
     try {
+      if (!await _file.exists()) {
+        await LocalDataProtection.restoreNewestValid(_file);
+      }
       if (await _file.exists()) {
-        final data =
-            jsonDecode(await _file.readAsString()) as Map<String, dynamic>;
+        Map<String, dynamic>? data;
+        try {
+          data = jsonDecode(await _file.readAsString()) as Map<String, dynamic>;
+        } catch (_) {
+          final restored = await LocalDataProtection.restoreNewestValid(_file);
+          if (!restored) {
+            storageWarning = 'The security lab data file is damaged and no valid backup was found. It was left untouched.';
+          } else {
+            data =
+                jsonDecode(await _file.readAsString()) as Map<String, dynamic>;
+            storageWarning = 'Security lab data was recovered from a backup.';
+          }
+        }
+        if (data == null) {
+          notifyListeners();
+          return;
+        }
         accessEvents.addAll(_maps(data['accessEvents']));
         socEvents.addAll(_maps(data['socEvents']));
         incidents.addAll(_maps(data['incidents']));
@@ -212,22 +237,88 @@ class SecurityLabState extends ChangeNotifier {
         if (savedPolicy is Map) {
           for (final role in roles) {
             final values = savedPolicy[role];
-            if (values is List) policy[role] = Set<String>.from(values);
+            if (values is List) {
+              // Keep existing grants and add newly introduced default permissions.
+              policy[role] = {
+                ...Set<String>.from(values),
+                ...(_defaults[role] ?? <String>{}),
+              };
+            }
           }
         }
       }
     } catch (_) {
-      // A damaged demo file must not prevent the hospital app from opening.
+      storageWarning = 'Security lab data could not be loaded. The original file was left untouched.';
     }
     notifyListeners();
   }
+
+  Future<void> reloadFromDisk() async {
+    accessEvents.clear();
+    socEvents.clear();
+    incidents.clear();
+    snapshots = [];
+    findings
+      ..clear()
+      ..addAll(_defaultFindings());
+    demoRecords = [
+      {'id': 'DEMO-PT-01', 'label': 'Synthetic record A', 'value': 'Baseline'},
+      {'id': 'DEMO-PT-02', 'label': 'Synthetic record B', 'value': 'Baseline'},
+    ];
+    lastRtoMs = null;
+    lastRpoSeconds = null;
+    lost = false;
+    lossAt = null;
+    storageWarning = null;
+    for (final role in roles) {
+      policy[role] = Set<String>.from(_defaults[role] ?? {});
+      revoked[role] = <String>{};
+    }
+    await _load();
+  }
+
+  List<Map<String, dynamic>> _defaultFindings() => [
+    {
+      'id': 'LAB-VULN-01',
+      'asset': 'Demo patient portal',
+      'finding': 'Unsupported demo web component',
+      'score': 9.1,
+      'severity': 'Critical',
+      'status': 'Open',
+      'treatment': 'Upgrade the demo component and validate in test.',
+    },
+    {
+      'id': 'LAB-VULN-02',
+      'asset': 'Demo records workstation',
+      'finding': 'Weak local configuration',
+      'score': 7.4,
+      'severity': 'High',
+      'status': 'Open',
+      'treatment': 'Apply the approved baseline configuration.',
+    },
+    {
+      'id': 'LAB-VULN-03',
+      'asset': 'Demo backup service',
+      'finding': 'Missing restore verification',
+      'score': 5.2,
+      'severity': 'Medium',
+      'status': 'Open',
+      'treatment': 'Run and record a controlled restore exercise.',
+    },
+  ];
 
   List<Map<String, dynamic>> _maps(dynamic value) => (value as List? ?? [])
       .map((item) => Map<String, dynamic>.from(item as Map))
       .toList();
 
   Future<void> save() async {
-    await _file.writeAsString(
+    if (storageWarning != null &&
+        storageWarning!.contains('damaged') &&
+        await _file.exists()) {
+      return;
+    }
+    await LocalDataProtection.writeJson(
+      _file,
       jsonEncode({
         'policy': {for (final e in policy.entries) e.key: e.value.toList()},
         'revoked': {for (final e in revoked.entries) e.key: e.value.toList()},
@@ -242,8 +333,13 @@ class SecurityLabState extends ChangeNotifier {
         'lost': lost,
         'lossAt': lossAt,
       }),
-      flush: true,
+      relatedFiles: [
+        File(
+          '${Directory.current.path}${Platform.pathSeparator}hospital_data.json',
+        ),
+      ],
     );
+    storageWarning = null;
     notifyListeners();
   }
 
@@ -262,7 +358,12 @@ class SecurityLabState extends ChangeNotifier {
       'result': allowed ? 'ALLOWED' : 'DENIED',
     });
     if (accessEvents.length > 500) accessEvents.removeLast();
-    unawaited(save());
+    unawaited(
+      save().catchError((Object error) {
+        storageWarning = 'Could not save the security event: $error';
+        notifyListeners();
+      }),
+    );
     return allowed;
   }
 
@@ -276,7 +377,12 @@ class SecurityLabState extends ChangeNotifier {
       'result': success ? 'ALLOWED' : 'DENIED',
     });
     if (accessEvents.length > 500) accessEvents.removeLast();
-    unawaited(save());
+    unawaited(
+      save().catchError((Object error) {
+        storageWarning = 'Could not save the sign-in event: $error';
+        notifyListeners();
+      }),
+    );
   }
 
   Future<void> revoke(String role, String permission) async {
